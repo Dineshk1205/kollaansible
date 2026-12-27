@@ -144,7 +144,7 @@
         create: true
         mode: "0600"
 
-    - name: Record the management NIC/IP and NICs without an IPv4 address
+    - name: Record the management NIC/IP and physical NICs without an IPv4 address (bridges like br-ex are ignored)
       ansible.builtin.set_fact:
         mgmt_ip: "{{ ansible_default_ipv4.address }}"
         mgmt_if: "{{ ansible_default_ipv4.interface }}"
@@ -152,6 +152,7 @@
           {{ ansible_interfaces | difference(['lo', ansible_default_ipv4.interface])
              | map('regex_replace', '-', '_') | map('extract', ansible_facts)
              | selectattr('type', 'defined') | selectattr('type', 'equalto', 'ether')
+             | selectattr('module', 'defined')
              | rejectattr('ipv4', 'defined') | map(attribute='device') | sort | list }}
 
     - name: Check this node trusts the image registry (set up by registry.yml)
