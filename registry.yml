@@ -11,13 +11,13 @@
 # Kolla then pulls <registry>/quay/openstack.kolla/<image> instead of quay.io directly.
 #
 # Required variable : harbor_admin_password   (Ascender survey)
-# Optional variables: harbor_version (default v2.16.0), harbor_data_volume (default /data)
+# Optional variables: harbor_version (default v2.15.5), harbor_data_volume (default /data)
 
 - name: 1. Certificates and Harbor on the registry host
   hosts: "{{ groups[harbor_group | default('deploy')] | sort | first }}"
   become: true
   vars:
-    harbor_version: v2.16.0
+    harbor_version: v2.15.5
     harbor_fqdn: "{{ inventory_hostname }}"
     harbor_ip: "{{ ansible_default_ipv4.address }}"
     pki_dir: /etc/lab-pki
