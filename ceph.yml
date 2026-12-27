@@ -1,0 +1,238 @@
+---
+# Deploy a Ceph cluster with cephadm on every host in the "ceph" inventory group.
+# Works with any number of hosts, any hostnames and any IPs (all taken from facts).
+#
+# Required variable : dashboard_password   (Ascender survey)
+# Optional variables: ceph_release         (default: umbrella)
+#                     ceph_ip              (per-host IP override; default: IP of the default route)
+#                     ceph_mon_count       (default: 5)
+#                     ceph_mgr_count       (default: 2)
+
+- name: 1. Prepare all Ceph hosts
+  hosts: ceph
+  become: true
+  tasks:
+    - name: Install required packages
+      ansible.builtin.dnf:
+        name: [podman, lvm2, chrony, python3]
+        state: present
+
+    - name: Enable time sync
+      ansible.builtin.service:
+        name: chronyd
+        state: started
+        enabled: true
+
+    - name: Stop firewalld (lab only)
+      ansible.builtin.service:
+        name: firewalld
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Download cephadm
+      ansible.builtin.get_url:
+        url: "https://download.ceph.com/rpm-{{ ceph_release | default('umbrella') }}/el9/noarch/cephadm"
+        dest: /usr/sbin/cephadm
+        mode: "0755"
+
+    - name: Record this host's name, IP and the bootstrap host
+      ansible.builtin.set_fact:
+        node_name: "{{ ansible_nodename }}"
+        node_ip: "{{ ceph_ip | default(ansible_default_ipv4.address) }}"
+        bootstrap_host: "{{ ansible_play_hosts_all | sort | first }}"
+
+- name: 2. Bootstrap the cluster on the first host
+  hosts: ceph
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Bootstrap
+      when: inventory_hostname == bootstrap_host
+      block:
+        - name: Run cephadm bootstrap
+          ansible.builtin.command:
+            argv: >-
+              {{ ['cephadm', 'bootstrap',
+                  '--mon-ip', node_ip,
+                  '--allow-fqdn-hostname',
+                  '--initial-dashboard-password', dashboard_password,
+                  '--dashboard-password-noupdate']
+                 + (['--single-host-defaults'] if ansible_play_hosts_all | length == 1 else []) }}
+            creates: /etc/ceph/ceph.conf
+          register: bootstrap_result
+          failed_when: false
+          no_log: true
+
+        - name: Stop and show the bootstrap error (password masked)
+          ansible.builtin.fail:
+            msg: "{{ (bootstrap_result.stderr_lines | default([]))[-25:] | map('replace', dashboard_password, '********') | list }}"
+          when: (bootstrap_result.rc | default(0)) != 0
+
+        - name: Read the cluster SSH public key
+          ansible.builtin.slurp:
+            src: /etc/ceph/ceph.pub
+          register: ceph_pub
+
+- name: 3. Authorize the cluster SSH key on all hosts
+  hosts: ceph
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Make sure /root/.ssh exists
+      ansible.builtin.file:
+        path: /root/.ssh
+        state: directory
+        mode: "0700"
+
+    - name: Add the cluster key for root
+      ansible.builtin.lineinfile:
+        path: /root/.ssh/authorized_keys
+        line: "{{ hostvars[bootstrap_host].ceph_pub.content | b64decode | trim }}"
+        create: true
+        mode: "0600"
+
+- name: 4. Add hosts and OSDs, then show status
+  hosts: ceph
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Cluster layout
+      when: inventory_hostname == bootstrap_host
+      block:
+        - name: Read the hosts Ceph already knows about
+          ansible.builtin.command:
+            argv: [cephadm, shell, --, ceph, orch, host, ls, --format, json]
+          register: orch_hosts
+          changed_when: false
+
+        - name: Write the cluster spec (only hosts that are new or not yet configured)
+          ansible.builtin.copy:
+            dest: /root/cluster.yaml
+            mode: "0644"
+            content: |
+              {% set mon_max = ceph_mon_count | default(5) | int %}
+              {% set mgr_max = ceph_mgr_count | default(2) | int %}
+              {% set known = {} %}
+              {% for x in orch_hosts.stdout | from_json %}
+              {% set _ = known.update({x.hostname: x.labels}) %}
+              {% endfor %}
+              {% set ns = namespace(mon=0, mgr=0) %}
+              {% for lbls in known.values() %}
+              {% if 'mon' in lbls %}{% set ns.mon = ns.mon + 1 %}{% endif %}
+              {% if 'mgr' in lbls %}{% set ns.mgr = ns.mgr + 1 %}{% endif %}
+              {% endfor %}
+              {% for h in ansible_play_hosts_all | sort %}
+              {% set name = hostvars[h].node_name %}
+              {% set have = known.get(name, []) %}
+              {% if 'osd' not in have %}
+              {% set labels = have | list %}
+              {% set _ = labels.append('osd') %}
+              {% if 'mon' not in labels and ns.mon < mon_max %}
+              {% set _ = labels.append('mon') %}{% set ns.mon = ns.mon + 1 %}
+              {% endif %}
+              {% if 'mgr' not in labels and ns.mgr < mgr_max %}
+              {% set _ = labels.append('mgr') %}{% set ns.mgr = ns.mgr + 1 %}
+              {% if '_admin' not in labels %}{% set _ = labels.append('_admin') %}{% endif %}
+              {% endif %}
+              service_type: host
+              hostname: {{ name }}
+              addr: {{ hostvars[h].node_ip }}
+              labels: {{ labels | to_json }}
+              ---
+              {% endif %}
+              {% endfor %}
+              service_type: mon
+              placement:
+                label: mon
+              ---
+              service_type: mgr
+              placement:
+                label: mgr
+              ---
+              service_type: osd
+              service_id: all-empty-disks
+              placement:
+                label: osd
+              spec:
+                data_devices:
+                  all: true
+
+        - name: Show what will be added
+          ansible.builtin.command:
+            argv: [grep, -E, "^(hostname|labels):", /root/cluster.yaml]
+          register: spec_hosts
+          changed_when: false
+          failed_when: false
+
+        - name: Print hosts being added
+          ansible.builtin.debug:
+            msg: "{{ spec_hosts.stdout_lines if spec_hosts.stdout_lines else ['No new hosts - cluster already has every host in the ceph group'] }}"
+
+        - name: Apply the cluster spec
+          ansible.builtin.command:
+            argv: [cephadm, shell, --mount, "/root/cluster.yaml:/mnt/cluster.yaml", --, ceph, orch, apply, -i, /mnt/cluster.yaml]
+          changed_when: false
+
+        - name: Wait until every usable disk has become an OSD (orchestrator view)
+          ansible.builtin.command:
+            argv: [cephadm, shell, --, ceph, orch, device, ls, --refresh, --format, json]
+          register: devices
+          until: >-
+            (devices.stdout | from_json | map(attribute='devices') | flatten
+             | selectattr('available') | list | length) == 0
+          retries: 60
+          delay: 20
+          changed_when: false
+
+        - name: Wait until all OSDs are up and in
+          ansible.builtin.command:
+            argv: [cephadm, shell, --, ceph, osd, stat, -f, json]
+          register: osd_stat
+          until: >-
+            (osd_stat.stdout | from_json).num_osds | int > 0 and
+            (osd_stat.stdout | from_json).num_up_osds == (osd_stat.stdout | from_json).num_osds and
+            (osd_stat.stdout | from_json).num_in_osds == (osd_stat.stdout | from_json).num_osds
+          retries: 60
+          delay: 20
+          changed_when: false
+
+        - name: Make sure the dashboard admin user matches the survey password
+          no_log: true
+          block:
+            - name: Write the password to a temporary file
+              ansible.builtin.copy:
+                dest: /root/.dashboard_pw
+                content: "{{ dashboard_password }}"
+                mode: "0600"
+
+            - name: Set the dashboard admin password
+              ansible.builtin.command:
+                argv: [cephadm, shell, --mount, "/root/.dashboard_pw:/mnt/dashboard_pw", --,
+                       ceph, dashboard, ac-user-set-password, admin, -i, /mnt/dashboard_pw, --force-password]
+              changed_when: false
+
+            - name: Make sure the admin user is enabled (not locked)
+              ansible.builtin.command:
+                argv: [cephadm, shell, --, ceph, dashboard, ac-user-enable, admin]
+              changed_when: false
+          always:
+            - name: Remove the temporary password file
+              ansible.builtin.file:
+                path: /root/.dashboard_pw
+                state: absent
+
+        - name: Collect cluster status
+          ansible.builtin.command:
+            argv: "{{ ['cephadm', 'shell', '--'] + item.split() }}"
+          loop:
+            - ceph -s
+            - ceph orch host ls
+            - ceph osd tree
+            - ceph orch ls
+          register: status
+          changed_when: false
+
+        - name: Print cluster status
+          ansible.builtin.debug:
+            msg: "{{ status.results | map(attribute='stdout_lines') | list }}"

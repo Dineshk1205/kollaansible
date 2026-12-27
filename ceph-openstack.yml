@@ -1,0 +1,118 @@
+---
+# Prepare Ceph for OpenStack (Kolla-Ansible, external Ceph):
+#   1. On the first Ceph admin host: create RBD pools and cephx users, read keyrings and a minimal ceph.conf.
+#   2. On the Kolla deploy host(s): write them into /etc/kolla/config/ in the layout Kolla expects.
+# Inventory groups used: "ceph" (from Foreman role=ceph) and "deploy" (from Foreman role=deploy).
+# Safe to re-run: pool and user creation are idempotent.
+
+- name: 1. Create OpenStack pools and users in Ceph
+  hosts: "{{ groups['ceph'] | sort | first }}"
+  become: true
+  gather_facts: false
+  vars:
+    ceph_pools: [volumes, images, vms, backups]
+    ceph_users:
+      - name: client.glance
+        caps: [mon, "profile rbd", osd, "profile rbd pool=images", mgr, "profile rbd pool=images"]
+      - name: client.cinder
+        caps: [mon, "profile rbd",
+               osd, "profile rbd pool=volumes, profile rbd pool=vms, profile rbd-read-only pool=images",
+               mgr, "profile rbd pool=volumes, profile rbd pool=vms"]
+      - name: client.cinder-backup
+        caps: [mon, "profile rbd", osd, "profile rbd pool=backups", mgr, "profile rbd pool=backups"]
+  tasks:
+    - name: Create pools (no-op if they exist)
+      ansible.builtin.command:
+        argv: [cephadm, shell, --, ceph, osd, pool, create, "{{ item }}"]
+      loop: "{{ ceph_pools }}"
+      changed_when: false
+
+    - name: Initialise pools for RBD
+      ansible.builtin.command:
+        argv: [cephadm, shell, --, rbd, pool, init, "{{ item }}"]
+      loop: "{{ ceph_pools }}"
+      changed_when: false
+
+    - name: Create cephx users (no-op if they exist with the same caps)
+      ansible.builtin.command:
+        argv: "{{ ['cephadm', 'shell', '--', 'ceph', 'auth', 'get-or-create', item.name] + item.caps }}"
+      loop: "{{ ceph_users }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+      no_log: true
+
+    - name: Read keyrings
+      ansible.builtin.command:
+        argv: [cephadm, shell, --, ceph, auth, get, "{{ item.name }}"]
+      loop: "{{ ceph_users }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: keyrings
+      changed_when: false
+      no_log: true
+
+    - name: Read a minimal ceph.conf
+      ansible.builtin.command:
+        argv: [cephadm, shell, --, ceph, config, generate-minimal-conf]
+      register: minimal_conf
+      changed_when: false
+
+    - name: Keep results for the next play
+      ansible.builtin.set_fact:
+        kolla_ceph_conf: "{{ minimal_conf.stdout | regex_replace('\\t', '') }}\n"
+        kolla_keyrings: "{{ dict(keyrings.results | map(attribute='item.name') | zip(keyrings.results | map(attribute='stdout'))) }}"
+      no_log: true
+
+    - name: Show pools
+      ansible.builtin.command:
+        argv: [cephadm, shell, --, ceph, osd, pool, ls, detail]
+      register: pools
+      changed_when: false
+
+    - name: Print pools
+      ansible.builtin.debug:
+        var: pools.stdout_lines
+
+- name: 2. Write Ceph files for Kolla on the deploy host
+  hosts: deploy
+  become: true
+  gather_facts: false
+  vars:
+    src: "{{ hostvars[groups['ceph'] | sort | first] }}"
+    kolla_ceph_files:
+      - { path: glance/ceph.conf,                               key: conf }
+      - { path: glance/ceph.client.glance.keyring,              key: client.glance }
+      - { path: cinder/ceph.conf,                               key: conf }
+      - { path: cinder/cinder-volume/ceph.client.cinder.keyring, key: client.cinder }
+      - { path: cinder/cinder-backup/ceph.client.cinder.keyring, key: client.cinder }
+      - { path: cinder/cinder-backup/ceph.client.cinder-backup.keyring, key: client.cinder-backup }
+      - { path: nova/ceph.conf,                                 key: conf }
+      - { path: nova/ceph.client.cinder.keyring,                key: client.cinder }
+  tasks:
+    - name: Create directories
+      ansible.builtin.file:
+        path: "/etc/kolla/config/{{ item }}"
+        state: directory
+        mode: "0750"
+      loop: [glance, cinder/cinder-volume, cinder/cinder-backup, nova]
+
+    - name: Write ceph.conf and keyrings
+      ansible.builtin.copy:
+        dest: "/etc/kolla/config/{{ item.path }}"
+        content: "{{ src.kolla_ceph_conf if item.key == 'conf' else (src.kolla_keyrings[item.key] | trim) ~ '\n' }}"
+        mode: "0640"
+      loop: "{{ kolla_ceph_files }}"
+      loop_control:
+        label: "{{ item.path }}"
+      no_log: true
+
+    - name: List files written
+      ansible.builtin.find:
+        paths: /etc/kolla/config
+        recurse: true
+      register: written
+
+    - name: Print files written
+      ansible.builtin.debug:
+        msg: "{{ written.files | map(attribute='path') | sort | list }}"
