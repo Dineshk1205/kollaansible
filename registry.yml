@@ -130,27 +130,31 @@
         mode: "0600"
       no_log: true
 
-    - name: Write harbor.yml from the shipped template
+    - name: Write harbor.yml from the shipped template (only changes it if settings differ)
       ansible.builtin.shell: |
-        set -e
-        cd /opt/harbor
-        cp harbor.yml.tmpl harbor.yml.new
-        python3 - "$@" <<'PY'
-        import re, sys
-        p = '/opt/harbor/harbor.yml.new'
-        s = open(p).read()
+        python3 - <<'PY'
+        import os, re
+        tmpl = open('/opt/harbor/harbor.yml.tmpl').read()
+        pw = open('/opt/harbor/.adminpw').read().strip()
+        s = tmpl
         s = re.sub(r'(?m)^hostname: .*$', 'hostname: {{ harbor_fqdn }}', s)
         s = re.sub(r'(?m)^(\s+certificate: ).*$', r'\g<1>{{ pki_dir }}/harbor.crt', s)
         s = re.sub(r'(?m)^(\s+private_key: ).*$', r'\g<1>{{ pki_dir }}/harbor.key', s)
-        s = re.sub(r'(?m)^harbor_admin_password: .*$', 'harbor_admin_password: ' + open('/opt/harbor/.adminpw').read().strip(), s)
+        s = re.sub(r'(?m)^harbor_admin_password: .*$', lambda m: 'harbor_admin_password: ' + pw, s)
         s = re.sub(r'(?m)^data_volume: .*$', 'data_volume: {{ harbor_data_volume | default("/data") }}', s)
-        open(p, 'w').write(s)
+        path = '/opt/harbor/harbor.yml'
+        old = open(path).read() if os.path.exists(path) else None
+        if old == s:
+            print('unchanged')
+        else:
+            open(path, 'w').write(s)
+            os.chmod(path, 0o600)
+            print('changed')
         PY
-        if cmp -s harbor.yml.new harbor.yml; then rm -f harbor.yml.new; echo unchanged; else mv harbor.yml.new harbor.yml; echo changed; fi
       args:
         executable: /bin/bash
       register: harbor_cfg
-      changed_when: "'changed' in harbor_cfg.stdout"
+      changed_when: harbor_cfg.stdout | trim == 'changed'
       no_log: true
 
     - name: Check whether Harbor is already running
@@ -236,7 +240,6 @@
         body_format: json
         body: {name: quay, type: quay, url: "https://quay.io", insecure: false}
         status_code: [201, 409]
-      no_log: true
 
     - name: Look up the endpoint id
       ansible.builtin.uri:
@@ -247,7 +250,6 @@
         ca_path: "{{ ca }}"
         return_content: true
       register: reg
-      no_log: true
 
     - name: Create the "quay" proxy-cache project, public, with auto-scan (no-op if it exists)
       ansible.builtin.uri:
@@ -260,10 +262,9 @@
         body_format: json
         body:
           project_name: quay
-          registry_id: "{{ (reg.json | selectattr('name', 'equalto', 'quay') | first).id }}"
+          registry_id: "{{ (reg.json | selectattr('name', 'equalto', 'quay') | first).id | int }}"
           metadata: {public: "true", auto_scan: "true"}
         status_code: [201, 409]
-      no_log: true
 
     - name: Read the project (to find its cleanup rule)
       ansible.builtin.uri:
@@ -274,7 +275,6 @@
         ca_path: "{{ ca }}"
         return_content: true
       register: proj
-      no_log: true
 
     - name: Remove the default 7-day cleanup rule so cached Kolla images are kept
       ansible.builtin.uri:
@@ -286,7 +286,6 @@
         ca_path: "{{ ca }}"
         status_code: [200, 404]
       when: proj.json.metadata.retention_id is defined
-      no_log: true
 
     - name: Check the cache works (pull one small Kolla image on this host)
       ansible.builtin.command:
