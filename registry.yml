@@ -29,6 +29,11 @@
            | map(attribute='size_available') | max) > 30 * 1024 * 1024 * 1024
         fail_msg: "Less than 30 GB free for Harbor data. Add disk space or set harbor_data_volume."
 
+    - name: Install tools this playbook needs (openssl, tar, gzip, python3)
+      ansible.builtin.dnf:
+        name: [openssl, tar, gzip, python3]
+        state: present
+
     - name: Create the PKI directory
       ansible.builtin.file:
         path: "{{ pki_dir }}"
