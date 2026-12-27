@@ -259,11 +259,13 @@
         url_password: "{{ harbor_admin_password }}"
         force_basic_auth: true
         ca_path: "{{ ca }}"
-        body_format: json
-        body:
-          project_name: quay
-          registry_id: "{{ (reg.json | selectattr('name', 'equalto', 'quay') | first).id | int }}"
-          metadata: {public: "true", auto_scan: "true"}
+        body_format: raw
+        headers:
+          Content-Type: application/json
+        body: >-
+          {{ {'project_name': 'quay',
+              'registry_id': (reg.json | selectattr('name', 'equalto', 'quay') | first).id,
+              'metadata': {'public': 'true', 'auto_scan': 'true'}} | to_json }}
         status_code: [201, 409]
 
     - name: Read the project (to find its cleanup rule)
