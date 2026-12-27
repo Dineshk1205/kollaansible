@@ -1,36 +1,127 @@
 ---
-# Pre-pull all Kolla images through the Harbor cache onto every OpenStack node.
+# Pre-pull the Kolla images through Harbor onto every OpenStack node, and make sure
+# Harbor keeps its own copy of each one (so later pulls and new nodes never need quay.io).
 # Runs only "kolla-ansible pull" - it does not deploy anything.
 # Order: ceph-openstack.yml -> registry.yml -> pull-images.yml -> kolla.yml
 #
 # Required variable : kolla_internal_vip_address (needed to write the same globals.yml as kolla.yml)
-# Optional variables: see kolla-config.yml
+# Optional variables: see kolla-config.yml, plus
+#   harbor_min_free_gb     free space needed on the Harbor host (default 15)
+#   harbor_admin_password  if set (e.g. survey), a vulnerability scan of all images is started at the end
+#
+# Why play 6 exists: a Harbor proxy cache stores an image only after it has served every
+# layer of it. A node that already has the layers (for example from an earlier pull from
+# quay.io) asks Harbor for the manifest only, so Harbor never stores the image.
+# Play 6 pulls each image on the Harbor host itself, which has none of the layers, so
+# Harbor fetches and stores every layer. Then it waits until Harbor lists every image.
 
 - name: Prepare deploy host, nodes and Kolla configuration
   ansible.builtin.import_playbook: kolla-config.yml
 
-- name: 4. Pull images through Harbor
+- name: 4. Pull images through Harbor onto the nodes
   hosts: deploy
   become: true
   vars:
     kolla_venv: /opt/kolla-venv
-    registry: "{{ kolla_registry | default(groups[harbor_group | default('deploy')] | sort | first) }}"
-    project: "{{ (kolla_registry_namespace | default('quay/openstack.kolla')).split('/') | first }}"
   tasks:
     - name: Run kolla-ansible pull
       ansible.builtin.include_tasks: kolla-step.yml
       vars:
         kolla_step: pull
 
-    - name: List the images now cached in Harbor
+- name: 5. Record which Kolla images each node uses
+  hosts: control:compute
+  become: true
+  gather_facts: false
+  vars:
+    prefix: "{{ kolla_registry | default(groups[harbor_group | default('deploy')] | sort | first) }}/{{ kolla_registry_namespace | default('quay/openstack.kolla') }}/"
+  tasks:
+    - name: List the images on this node
+      ansible.builtin.command:
+        cmd: "docker images --format {% raw %}'{{.Repository}}:{{.Tag}}'{% endraw %}"
+      register: node_images
+      changed_when: false
+
+    - name: Keep only the Kolla images that come from Harbor
+      ansible.builtin.set_fact:
+        kolla_images: "{{ node_images.stdout_lines | select('match', '^' ~ (prefix | regex_escape)) | reject('search', ':<none>$') | list }}"
+
+- name: 6. Make Harbor store every image the nodes use
+  hosts: "{{ groups[harbor_group | default('deploy')] | sort | first }}"
+  become: true
+  gather_facts: false
+  vars:
+    registry: "{{ kolla_registry | default(groups[harbor_group | default('deploy')] | sort | first) }}"
+    project: "{{ (kolla_registry_namespace | default('quay/openstack.kolla')).split('/') | first }}"
+    nodes: "{{ groups['control'] | union(groups['compute']) }}"
+    images: "{{ nodes | map('extract', hostvars, 'kolla_images') | select('defined') | flatten | unique | sort }}"
+    # Harbor repository names look like "quay/openstack.kolla/keystone" (no registry, no tag)
+    wanted: "{{ images | map('regex_replace', '^' ~ (registry | regex_escape) ~ '/', '') | map('regex_replace', ':[^:/]+$', '') | unique | sort }}"
+    ca: /etc/pki/ca-trust/source/anchors/lab-root-ca.crt
+  tasks:
+    - name: Stop if no Kolla images were found on the nodes
+      ansible.builtin.assert:
+        that:
+          - images | length > 0
+          - wanted | length <= 100
+        fail_msg: "Found {{ images | length }} Kolla images on the nodes (expected 1-100). Check play 4 output."
+
+    - name: Check free space where Harbor keeps its data
+      ansible.builtin.shell: |
+        set -o pipefail
+        df -Pk "$(awk '/^data_volume:/ {print $2}' /opt/harbor/harbor.yml)" | awk 'NR==2 {print int($4/1048576)}'
+      args:
+        executable: /bin/bash
+      register: free_gb
+      changed_when: false
+
+    - name: Stop if the Harbor host is short of disk space
+      ansible.builtin.assert:
+        that: free_gb.stdout | int >= harbor_min_free_gb | default(15) | int
+        fail_msg: "Only {{ free_gb.stdout }} GB free for Harbor data; need {{ harbor_min_free_gb | default(15) }} GB. Grow the disk and re-run."
+        success_msg: "{{ free_gb.stdout }} GB free for Harbor data"
+
+    - name: Pull each image through Harbor on this host, then remove the local copy
+      ansible.builtin.shell: |
+        set -e
+        docker rmi -f "{{ item }}" >/dev/null 2>&1 || true
+        docker pull -q "{{ item }}"
+        docker rmi "{{ item }}" >/dev/null
+      loop: "{{ images }}"
+      register: warm
+      until: warm.rc == 0
+      retries: 3
+      delay: 15
+      changed_when: false
+
+    - name: Wait until Harbor lists every image (it saves them in the background)
       ansible.builtin.uri:
         url: "https://{{ registry }}/api/v2.0/projects/{{ project }}/repositories?page_size=100"
-        ca_path: /etc/pki/ca-trust/source/anchors/lab-root-ca.crt
+        ca_path: "{{ ca }}"
         return_content: true
       register: repos
+      until: >-
+        (wanted | difference(repos.json | default([]) | map(attribute='name')
+        | map('regex_replace', '^(?!' ~ (project | regex_escape) ~ '/)', project ~ '/') | list)) | length == 0
+      retries: 40
+      delay: 15
 
-    - name: Show cached images
+    - name: Start a vulnerability scan of all images (only when harbor_admin_password is given)
+      ansible.builtin.uri:
+        url: "https://{{ registry }}/api/v2.0/system/scanAll/schedule"
+        method: POST
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: true
+        ca_path: "{{ ca }}"
+        body_format: json
+        body: {schedule: {type: Manual}}
+        status_code: [201, 202, 409, 412]
+      register: scan
+      when: harbor_admin_password is defined
+
+    - name: Result
       ansible.builtin.debug:
         msg:
-          - "Images cached in Harbor project '{{ project }}': {{ repos.json | length }}"
-          - "{{ repos.json | map(attribute='name') | sort | list }}"
+          - "Harbor project '{{ project }}' now stores {{ repos.json | length }} images (needed {{ wanted | length }})."
+          - "{{ 'Scan started - see Projects > ' ~ project ~ ' > Repositories for CVEs.' if (scan.status | default(0)) in [201, 202] else 'Scan: already running, or not requested (no harbor_admin_password). Interrogation Services > Scan now also works.' }}"
