@@ -6,6 +6,9 @@
 # Optional variables: kolla_branch                 (default: stable/2026.1)
 #                     kolla_external_interface     (default: auto-detected NIC with no IPv4)
 #                     kolla_action                 (default: deploy; also: prechecks, reconfigure, pull)
+#                     kolla_registry               (default: first host of group harbor_group/deploy, i.e. the Harbor from registry.yml)
+#                     kolla_registry_namespace     (default: quay/openstack.kolla = Harbor cache of the Kolla images)
+#                     kolla_use_test_images        (default: false; only for pulling straight from quay.io)
 #
 # Run ceph-openstack.yml first: it writes the Ceph files into /etc/kolla/config on the deploy host.
 
@@ -186,6 +189,7 @@
           - "Computes: {{ groups['compute'] | sort }}"
           - "Management NIC: {{ mgmt_interface }}  External NIC: {{ ext_interface }}"
           - "Internal VIP: {{ kolla_internal_vip_address }}  Nova virt type: {{ virt_type }}"
+          - "Image registry: {{ kolla_registry | default(groups[harbor_group | default('deploy')] | sort | first) }}/{{ kolla_registry_namespace | default('quay/openstack.kolla') }}"
 
     - name: Write globals.yml
       ansible.builtin.copy:
@@ -198,6 +202,10 @@
           neutron_external_interface: "{{ ext_interface }}"
           kolla_internal_vip_address: "{{ kolla_internal_vip_address }}"
           neutron_plugin_agent: "openvswitch"
+
+          # Images come from our own Harbor registry (see registry.yml), not straight from quay.io
+          docker_registry: "{{ kolla_registry | default(groups[harbor_group | default('deploy')] | sort | first) }}"
+          docker_namespace: "{{ kolla_registry_namespace | default('quay/openstack.kolla') }}"
           nova_compute_virt_type: "{{ virt_type }}"
 
           enable_cinder: "yes"
@@ -251,26 +259,18 @@
         ANSIBLE_HOST_KEY_CHECKING: "False"
       changed_when: false
 
-    - name: "Run kolla-ansible (bootstrap-servers, prechecks, {{ kolla_action | default('deploy') }}, post-deploy)"
-      ansible.builtin.command:
-        argv: ["{{ kolla_venv }}/bin/kolla-ansible", "{{ item }}", -i, /etc/kolla/multinode]
-      loop: "{{ ['bootstrap-servers', 'prechecks', kolla_action | default('deploy'), 'post-deploy']
-                if (kolla_action | default('deploy')) in ['deploy', 'reconfigure']
-                else [kolla_action] }}"
-      environment:
-        PATH: "{{ kolla_venv }}/bin:{{ ansible_env.PATH }}"
-        ANSIBLE_HOST_KEY_CHECKING: "False"
-      async: 10800
-      poll: 30
-      register: kolla_run
-      changed_when: true
+    - name: Choose the kolla-ansible steps to run
+      ansible.builtin.set_fact:
+        kolla_steps: >-
+          {{ ['bootstrap-servers', 'prechecks', kolla_action | default('deploy'), 'post-deploy']
+             if (kolla_action | default('deploy')) in ['deploy', 'reconfigure']
+             else [kolla_action] }}
 
-    - name: Show the last lines of each kolla-ansible step
-      ansible.builtin.debug:
-        msg: "{{ item.item }}: {{ item.stdout_lines[-6:] | default([]) }}"
-      loop: "{{ kolla_run.results }}"
+    - name: Run kolla-ansible steps one by one (stops at the first failure)
+      ansible.builtin.include_tasks: kolla-step.yml
+      loop: "{{ kolla_steps }}"
       loop_control:
-        label: "{{ item.item }}"
+        loop_var: kolla_step
 
     - name: Check the OpenStack services
       ansible.builtin.shell: |
