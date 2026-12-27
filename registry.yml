@@ -166,15 +166,23 @@
       when: harbor_cfg is changed or 'harbor-core' not in harbor_running.stdout
       changed_when: true
 
-    - name: Wait for the Harbor API
-      ansible.builtin.uri:
-        url: "https://{{ harbor_fqdn }}/api/v2.0/health"
-        ca_path: "{{ pki_dir }}/ca.crt"
-        return_content: true
-      register: harbor_health
-      until: harbor_health.status == 200 and (harbor_health.json.status | default('')) == 'healthy'
-      retries: 30
-      delay: 10
+    - name: Wait until the Harbor API reports healthy (checks every 5 s, up to 5 min)
+      ansible.builtin.shell: |
+        for i in $(seq 1 60); do
+          if curl -fsS --cacert {{ pki_dir }}/ca.crt https://{{ harbor_fqdn }}/api/v2.0/health | grep -q '"status":"healthy"'; then
+            echo "healthy after $((i * 5)) s"; exit 0
+          fi
+          sleep 5
+        done
+        echo "Harbor did not become healthy within 5 minutes"; exit 1
+      args:
+        executable: /bin/bash
+      register: harbor_wait
+      changed_when: false
+
+    - name: Harbor status
+      ansible.builtin.debug:
+        msg: "Harbor API {{ harbor_wait.stdout }}"
 
 - name: 2. Trust the lab CA on the OpenStack nodes and the registry host
   hosts: "control:compute:{{ harbor_group | default('deploy') }}"
@@ -280,7 +288,7 @@
       when: proj.json.metadata.retention_id is defined
       no_log: true
 
-    - name: Test a pull through the cache (one small Kolla image)
+    - name: Check the cache works (pull one small Kolla image on this host)
       ansible.builtin.command:
         argv: [docker, pull, "{{ inventory_hostname }}/quay/openstack.kolla/cron:{{ kolla_openstack_tag | default('2026.1-rocky-10') }}"]
       register: test_pull
