@@ -18,10 +18,10 @@
 - name: "Stop if kolla-ansible {{ kolla_step }} failed (failed tasks shown)"
   ansible.builtin.fail:
     msg: >-
-      kolla-ansible {{ kolla_step }} failed (rc={{ kolla_result.rc }}). Full log: /var/log/kolla-{{ kolla_step }}.log on the deploy host.
-      Failed tasks: {{ (kolla_result.stdout_lines | select('search', 'fatal:|FAILED!') | list)[-8:] }}
-  when: kolla_result.rc != 0
+      kolla-ansible {{ kolla_step }} failed (rc={{ kolla_result.rc | default('timeout') }}). Full log: /var/log/kolla-{{ kolla_step }}.log on the deploy host.
+      Failed tasks: {{ ((kolla_result.stdout_lines | default([])) | select('search', 'fatal:|FAILED!') | list)[-8:] }}
+  when: (kolla_result.rc | default(1)) != 0
 
 - name: "kolla-ansible {{ kolla_step }} finished"
   ansible.builtin.debug:
-    msg: "{{ kolla_result.stdout_lines | select('search', 'PLAY RECAP|ok=') | list }}"
+    msg: "{{ (kolla_result.stdout_lines | default([])) | select('search', 'PLAY RECAP|ok=') | list }}"
