@@ -1,0 +1,290 @@
+---
+# Private image registry (Harbor) for Kolla, with a pull-through cache of the Kolla images.
+#
+# Runs on the first host of group "deploy" by default (set harbor_group to use another group, e.g. "registry").
+# What it does:
+#   1. Creates a lab CA and a TLS certificate for the registry host (skipped if they already exist).
+#   2. Makes every OpenStack node and the registry host trust that CA (system trust + Docker certs.d).
+#   3. Installs Docker and Harbor (with Trivy scanning) on the registry host.
+#   4. Creates a Harbor project "quay" that caches images from quay.io on first pull, with auto-scan on,
+#      and removes the default 7-day cleanup rule so cached images are kept.
+# Kolla then pulls <registry>/quay/openstack.kolla/<image> instead of quay.io directly.
+#
+# Required variable : harbor_admin_password   (Ascender survey)
+# Optional variables: harbor_version (default v2.16.0), harbor_data_volume (default /data)
+
+- name: 1. Certificates and Harbor on the registry host
+  hosts: "{{ groups[harbor_group | default('deploy')] | sort | first }}"
+  become: true
+  vars:
+    harbor_version: v2.16.0
+    harbor_fqdn: "{{ inventory_hostname }}"
+    harbor_ip: "{{ ansible_default_ipv4.address }}"
+    pki_dir: /etc/lab-pki
+  tasks:
+    - name: Check there is enough free space for images (30 GB)
+      ansible.builtin.assert:
+        that: >-
+          (ansible_mounts | selectattr('mount', 'in', [harbor_data_volume | default('/data'), '/'])
+           | map(attribute='size_available') | max) > 30 * 1024 * 1024 * 1024
+        fail_msg: "Less than 30 GB free for Harbor data. Add disk space or set harbor_data_volume."
+
+    - name: Create the PKI directory
+      ansible.builtin.file:
+        path: "{{ pki_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Create the lab root CA (once)
+      ansible.builtin.command:
+        argv: [openssl, req, -x509, -new, -nodes, -newkey, "rsa:4096", -sha256, -days, "3650",
+               -subj, "/CN=Lab Root CA", -keyout, "{{ pki_dir }}/ca.key", -out, "{{ pki_dir }}/ca.crt"]
+        creates: "{{ pki_dir }}/ca.crt"
+
+    - name: Write the certificate extensions (name and IP of the registry)
+      ansible.builtin.copy:
+        dest: "{{ pki_dir }}/harbor.ext"
+        mode: "0600"
+        content: |
+          subjectAltName=DNS:{{ harbor_fqdn }},IP:{{ harbor_ip }}
+          extendedKeyUsage=serverAuth
+          keyUsage=digitalSignature,keyEncipherment
+
+    - name: Create the registry key and certificate request (once)
+      ansible.builtin.command:
+        argv: [openssl, req, -new, -nodes, -newkey, "rsa:4096", -sha256,
+               -subj, "/CN={{ harbor_fqdn }}", -keyout, "{{ pki_dir }}/harbor.key", -out, "{{ pki_dir }}/harbor.csr"]
+        creates: "{{ pki_dir }}/harbor.key"
+
+    - name: Sign the registry certificate with the lab CA (once)
+      ansible.builtin.command:
+        argv: [openssl, x509, -req, -in, "{{ pki_dir }}/harbor.csr", -CA, "{{ pki_dir }}/ca.crt",
+               -CAkey, "{{ pki_dir }}/ca.key", -CAcreateserial, -days, "825", -sha256,
+               -extfile, "{{ pki_dir }}/harbor.ext", -out, "{{ pki_dir }}/harbor.crt"]
+        creates: "{{ pki_dir }}/harbor.crt"
+
+    - name: Read the CA certificate (shared with all nodes in play 2)
+      ansible.builtin.slurp:
+        src: "{{ pki_dir }}/ca.crt"
+      register: lab_ca
+
+    - name: Add Docker's package repository
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/centos/docker-ce.repo
+        dest: /etc/yum.repos.d/docker-ce.repo
+        mode: "0644"
+
+    - name: Install Docker and the compose plugin
+      ansible.builtin.dnf:
+        name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+        state: present
+
+    - name: Start Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Open HTTPS in firewalld (if firewalld is running)
+      ansible.builtin.command:
+        argv: [firewall-cmd, --permanent, --add-service=https]
+      register: fw
+      changed_when: false
+      failed_when: false
+
+    - name: Reload firewalld (if firewalld is running)
+      ansible.builtin.command:
+        argv: [firewall-cmd, --reload]
+      changed_when: false
+      failed_when: false
+      when: fw.rc == 0
+
+    - name: Download the Harbor online installer
+      ansible.builtin.get_url:
+        url: "https://github.com/goharbor/harbor/releases/download/{{ harbor_version }}/harbor-online-installer-{{ harbor_version }}.tgz"
+        dest: "/opt/harbor-online-installer-{{ harbor_version }}.tgz"
+        mode: "0644"
+
+    - name: Unpack the installer
+      ansible.builtin.unarchive:
+        src: "/opt/harbor-online-installer-{{ harbor_version }}.tgz"
+        dest: /opt
+        remote_src: true
+        creates: /opt/harbor/install.sh
+
+    - name: Make sure /opt/harbor exists (installer unpacks there)
+      ansible.builtin.file:
+        path: /opt/harbor
+        state: directory
+        mode: "0755"
+
+    - name: Store the admin password for the installer (root only)
+      ansible.builtin.copy:
+        dest: /opt/harbor/.adminpw
+        content: "{{ harbor_admin_password }}"
+        mode: "0600"
+      no_log: true
+
+    - name: Write harbor.yml from the shipped template
+      ansible.builtin.shell: |
+        set -e
+        cd /opt/harbor
+        cp harbor.yml.tmpl harbor.yml.new
+        python3 - "$@" <<'PY'
+        import re, sys
+        p = '/opt/harbor/harbor.yml.new'
+        s = open(p).read()
+        s = re.sub(r'(?m)^hostname: .*$', 'hostname: {{ harbor_fqdn }}', s)
+        s = re.sub(r'(?m)^(\s+certificate: ).*$', r'\g<1>{{ pki_dir }}/harbor.crt', s)
+        s = re.sub(r'(?m)^(\s+private_key: ).*$', r'\g<1>{{ pki_dir }}/harbor.key', s)
+        s = re.sub(r'(?m)^harbor_admin_password: .*$', 'harbor_admin_password: ' + open('/opt/harbor/.adminpw').read().strip(), s)
+        s = re.sub(r'(?m)^data_volume: .*$', 'data_volume: {{ harbor_data_volume | default("/data") }}', s)
+        open(p, 'w').write(s)
+        PY
+        if cmp -s harbor.yml.new harbor.yml; then rm -f harbor.yml.new; echo unchanged; else mv harbor.yml.new harbor.yml; echo changed; fi
+      args:
+        executable: /bin/bash
+      register: harbor_cfg
+      changed_when: "'changed' in harbor_cfg.stdout"
+      no_log: true
+
+    - name: Check whether Harbor is already running
+      ansible.builtin.command:
+        argv: [docker, ps, --filter, name=harbor-core, --format, "{{ '{{' }}.Names{{ '}}' }}"]
+      register: harbor_running
+      changed_when: false
+
+    - name: Install / reconfigure Harbor with Trivy (only when new or config changed)
+      ansible.builtin.command:
+        argv: [./install.sh, --with-trivy]
+        chdir: /opt/harbor
+      when: harbor_cfg is changed or 'harbor-core' not in harbor_running.stdout
+      changed_when: true
+
+    - name: Wait for the Harbor API
+      ansible.builtin.uri:
+        url: "https://{{ harbor_fqdn }}/api/v2.0/health"
+        ca_path: "{{ pki_dir }}/ca.crt"
+        return_content: true
+      register: harbor_health
+      until: harbor_health.status == 200 and (harbor_health.json.status | default('')) == 'healthy'
+      retries: 30
+      delay: 10
+
+- name: 2. Trust the lab CA on the OpenStack nodes and the registry host
+  hosts: "control:compute:{{ harbor_group | default('deploy') }}"
+  become: true
+  gather_facts: false
+  vars:
+    registry_host: "{{ (groups[harbor_group | default('deploy')] | sort)[0] }}"
+    ca_pem: "{{ hostvars[registry_host].lab_ca.content | b64decode }}"
+  tasks:
+    - name: Add the CA to the system trust store
+      ansible.builtin.copy:
+        dest: /etc/pki/ca-trust/source/anchors/lab-root-ca.crt
+        content: "{{ ca_pem }}"
+        mode: "0644"
+      register: ca_file
+
+    - name: Refresh the system trust store
+      ansible.builtin.command:
+        argv: [update-ca-trust, extract]
+      when: ca_file is changed
+      changed_when: true
+
+    - name: Create the Docker certs directory for the registry
+      ansible.builtin.file:
+        path: "/etc/docker/certs.d/{{ registry_host }}"
+        state: directory
+        mode: "0755"
+
+    - name: Trust the CA for Docker pulls from the registry
+      ansible.builtin.copy:
+        dest: "/etc/docker/certs.d/{{ registry_host }}/ca.crt"
+        content: "{{ ca_pem }}"
+        mode: "0644"
+
+- name: 3. Configure the Harbor cache project for Kolla images
+  hosts: "{{ groups[harbor_group | default('deploy')] | sort | first }}"
+  become: true
+  gather_facts: false
+  vars:
+    api: "https://{{ inventory_hostname }}/api/v2.0"
+    ca: /etc/lab-pki/ca.crt
+  tasks:
+    - name: Create the quay.io registry endpoint (no-op if it exists)
+      ansible.builtin.uri:
+        url: "{{ api }}/registries"
+        method: POST
+        url_username: admin
+        url_password: "{{ harbor_admin_password }}"
+        force_basic_auth: true
+        ca_path: "{{ ca }}"
+        body_format: json
+        body: {name: quay, type: quay, url: "https://quay.io", insecure: false}
+        status_code: [201, 409]
+      no_log: true
+
+    - name: Look up the endpoint id
+      ansible.builtin.uri:
+        url: "{{ api }}/registries?name=quay"
+        url_username: admin
+        url_password: "{{ harbor_admin_password }}"
+        force_basic_auth: true
+        ca_path: "{{ ca }}"
+        return_content: true
+      register: reg
+      no_log: true
+
+    - name: Create the "quay" proxy-cache project, public, with auto-scan (no-op if it exists)
+      ansible.builtin.uri:
+        url: "{{ api }}/projects"
+        method: POST
+        url_username: admin
+        url_password: "{{ harbor_admin_password }}"
+        force_basic_auth: true
+        ca_path: "{{ ca }}"
+        body_format: json
+        body:
+          project_name: quay
+          registry_id: "{{ (reg.json | selectattr('name', 'equalto', 'quay') | first).id }}"
+          metadata: {public: "true", auto_scan: "true"}
+        status_code: [201, 409]
+      no_log: true
+
+    - name: Read the project (to find its cleanup rule)
+      ansible.builtin.uri:
+        url: "{{ api }}/projects/quay"
+        url_username: admin
+        url_password: "{{ harbor_admin_password }}"
+        force_basic_auth: true
+        ca_path: "{{ ca }}"
+        return_content: true
+      register: proj
+      no_log: true
+
+    - name: Remove the default 7-day cleanup rule so cached Kolla images are kept
+      ansible.builtin.uri:
+        url: "{{ api }}/retentions/{{ proj.json.metadata.retention_id }}"
+        method: DELETE
+        url_username: admin
+        url_password: "{{ harbor_admin_password }}"
+        force_basic_auth: true
+        ca_path: "{{ ca }}"
+        status_code: [200, 404]
+      when: proj.json.metadata.retention_id is defined
+      no_log: true
+
+    - name: Test a pull through the cache (one small Kolla image)
+      ansible.builtin.command:
+        argv: [docker, pull, "{{ inventory_hostname }}/quay/openstack.kolla/cron:{{ kolla_openstack_tag | default('2026.1-rocky-10') }}"]
+      register: test_pull
+      changed_when: false
+      failed_when: false
+
+    - name: Show the result
+      ansible.builtin.debug:
+        msg:
+          - "Harbor UI: https://{{ inventory_hostname }}  (user admin)"
+          - "Kolla will pull from: {{ inventory_hostname }}/quay/openstack.kolla/<image>"
+          - "Test pull: {{ 'OK' if test_pull.rc == 0 else 'FAILED - ' ~ (test_pull.stderr | default('')) }}"
