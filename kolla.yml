@@ -20,22 +20,26 @@
         name: [git, python3-devel, libffi-devel, gcc, openssl-devel, python3-libselinux]
         state: present
 
-    - name: Create the Python virtual environment and upgrade pip
-      ansible.builtin.pip:
-        name: pip
-        state: latest
-        virtualenv: "{{ kolla_venv }}"
-        virtualenv_command: python3 -m venv
+    - name: Create the Python virtual environment
+      ansible.builtin.command:
+        argv: [python3, -m, venv, "{{ kolla_venv }}"]
+        creates: "{{ kolla_venv }}/bin/python"
 
-    - name: Install Kolla-Ansible
-      ansible.builtin.pip:
-        name: "git+https://opendev.org/openstack/kolla-ansible@{{ kolla_branch | default('stable/2026.1') }}"
-        virtualenv: "{{ kolla_venv }}"
+    - name: Upgrade pip in the virtual environment
+      ansible.builtin.command:
+        argv: ["{{ kolla_venv }}/bin/pip", install, --upgrade, pip]
+      register: pip_upgrade
+      changed_when: "'Successfully installed' in pip_upgrade.stdout"
 
-    - name: Install the OpenStack client
-      ansible.builtin.pip:
-        name: python-openstackclient
-        virtualenv: "{{ kolla_venv }}"
+    - name: Install Kolla-Ansible and the OpenStack client
+      ansible.builtin.command:
+        argv:
+          - "{{ kolla_venv }}/bin/pip"
+          - install
+          - "git+https://opendev.org/openstack/kolla-ansible@{{ kolla_branch | default('stable/2026.1') }}"
+          - python-openstackclient
+      register: pip_kolla
+      changed_when: "'Successfully installed' in pip_kolla.stdout"
 
     - name: Create /etc/kolla
       ansible.builtin.file:
