@@ -1,0 +1,36 @@
+---
+# Pre-pull all Kolla images through the Harbor cache onto every OpenStack node.
+# Runs only "kolla-ansible pull" - it does not deploy anything.
+# Order: ceph-openstack.yml -> registry.yml -> pull-images.yml -> kolla.yml
+#
+# Required variable : kolla_internal_vip_address (needed to write the same globals.yml as kolla.yml)
+# Optional variables: see kolla-config.yml
+
+- name: Prepare deploy host, nodes and Kolla configuration
+  ansible.builtin.import_playbook: kolla-config.yml
+
+- name: 4. Pull images through Harbor
+  hosts: deploy
+  become: true
+  vars:
+    kolla_venv: /opt/kolla-venv
+    registry: "{{ kolla_registry | default(groups[harbor_group | default('deploy')] | sort | first) }}"
+    project: "{{ (kolla_registry_namespace | default('quay/openstack.kolla')).split('/') | first }}"
+  tasks:
+    - name: Run kolla-ansible pull
+      ansible.builtin.include_tasks: kolla-step.yml
+      vars:
+        kolla_step: pull
+
+    - name: List the images now cached in Harbor
+      ansible.builtin.uri:
+        url: "https://{{ registry }}/api/v2.0/projects/{{ project }}/repositories?page_size=100"
+        ca_path: /etc/pki/ca-trust/source/anchors/lab-root-ca.crt
+        return_content: true
+      register: repos
+
+    - name: Show cached images
+      ansible.builtin.debug:
+        msg:
+          - "Images cached in Harbor project '{{ project }}': {{ repos.json | length }}"
+          - "{{ repos.json | map(attribute='name') | sort | list }}"
