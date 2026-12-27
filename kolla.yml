@@ -60,12 +60,43 @@
         argv: ["{{ kolla_venv }}/bin/kolla-genpwd"]
       changed_when: false
 
-    - name: Install Kolla-Ansible Galaxy dependencies
-      ansible.builtin.command:
-        argv: ["{{ kolla_venv }}/bin/kolla-ansible", install-deps]
+    - name: Install Ansible collections Kolla needs
       environment:
         PATH: "{{ kolla_venv }}/bin:{{ ansible_env.PATH }}"
-      changed_when: false
+      block:
+        - name: Try the normal way (kolla-ansible install-deps, from Ansible Galaxy)
+          ansible.builtin.command:
+            argv: ["{{ kolla_venv }}/bin/kolla-ansible", install-deps]
+          register: install_deps
+          until: install_deps.rc == 0
+          retries: 2
+          delay: 60
+          changed_when: false
+      rescue:
+        - name: Galaxy unavailable - install openstack.kolla straight from opendev
+          ansible.builtin.command:
+            argv: ["{{ kolla_venv }}/bin/ansible-galaxy", collection, install, --force,
+                   "git+https://opendev.org/openstack/ansible-collection-kolla.git,{{ kolla_branch | default('stable/2026.1') }}"]
+          changed_when: true
+
+        - name: Galaxy unavailable - install the other collections from PyPI (ansible 12 bundle, no ansible-core change)
+          ansible.builtin.command:
+            argv: ["{{ kolla_venv }}/bin/pip", install, --no-deps, "ansible>=12,<13"]
+          register: pip_bundle
+          changed_when: "'Successfully installed' in pip_bundle.stdout"
+
+        - name: Show the collection versions now available
+          ansible.builtin.shell: |
+            set -o pipefail
+            {{ kolla_venv }}/bin/ansible-galaxy collection list 2>/dev/null | grep -E '^(openstack.kolla|ansible.netcommon|ansible.posix|ansible.utils|community.crypto|community.general|community.docker|containers.podman) ' | sort -u
+          args:
+            executable: /bin/bash
+          register: coll_list
+          changed_when: false
+
+        - name: Print collection versions (compare with requirements-core.yml)
+          ansible.builtin.debug:
+            var: coll_list.stdout_lines
 
     - name: Create an SSH key for root (used by Kolla to reach the nodes)
       ansible.builtin.command:
