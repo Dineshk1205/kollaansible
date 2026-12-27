@@ -5,7 +5,8 @@
 # Required variable : kolla_internal_vip_address   (free IP on the management network)
 # Optional variables: kolla_branch                 (default: stable/2026.1)
 #                     kolla_external_interface     (default: auto-detected NIC with no IPv4)
-#                     kolla_action                 (default: deploy; also: prechecks, reconfigure, pull)
+#                     kolla_action                 (default: full = bootstrap-servers, prechecks, pull, deploy, post-deploy;
+#                                                   also: deploy, pull, prechecks, reconfigure)
 #                     kolla_registry               (default: first host of group harbor_group/deploy, i.e. the Harbor from registry.yml)
 #                     kolla_registry_namespace     (default: quay/openstack.kolla = Harbor cache of the Kolla images)
 #                     kolla_use_test_images        (default: false; only for pulling straight from quay.io)
@@ -262,9 +263,10 @@
     - name: Choose the kolla-ansible steps to run
       ansible.builtin.set_fact:
         kolla_steps: >-
-          {{ ['bootstrap-servers', 'prechecks', kolla_action | default('deploy'), 'post-deploy']
-             if (kolla_action | default('deploy')) in ['deploy', 'reconfigure']
-             else [kolla_action] }}
+          {{ {'full':        ['bootstrap-servers', 'prechecks', 'pull', 'deploy', 'post-deploy'],
+              'deploy':      ['bootstrap-servers', 'prechecks', 'deploy', 'post-deploy'],
+              'reconfigure': ['prechecks', 'reconfigure', 'post-deploy']}
+             .get(kolla_action | default('full'), [kolla_action | default('full')]) }}
 
     - name: Run kolla-ansible steps one by one (stops at the first failure)
       ansible.builtin.include_tasks: kolla-step.yml
@@ -284,7 +286,7 @@
         OS_CLIENT_CONFIG_FILE: /etc/kolla/clouds.yaml
       register: os_check
       changed_when: false
-      when: (kolla_action | default('deploy')) in ['deploy', 'reconfigure']
+      when: (kolla_action | default('full')) in ['full', 'deploy', 'reconfigure']
 
     - name: Print OpenStack status
       ansible.builtin.debug:
